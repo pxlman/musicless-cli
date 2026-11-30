@@ -169,7 +169,7 @@ def stream(a):
             durs.append(end - start)
             last = i == len(segs) - 1
             write_playlist(m3u8, durs, last)
-            if i == min(1, len(segs) - 1):
+            if i == 0:
                 open(os.path.join(out, "ready"), "w").close()
             print(f"{i + 1}/{len(segs)}", flush=True)
     print("Done")
