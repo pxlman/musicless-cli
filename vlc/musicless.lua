@@ -35,6 +35,14 @@ local function cache_dir()
   if not home or home == "" then home = "/tmp" end
   return home .. "/.cache/musicless/stream"
 end
+local function current_seconds()
+  local ok, t = pcall(function() return vlc.var.get(vlc.object.input(), "time") end)
+  if ok and tonumber(t) and tonumber(t) > 0 then return tonumber(t) / 1000000 end
+  local ok2, pos = pcall(function() return vlc.var.get(vlc.object.input(), "position") end)
+  local ok3, dur = pcall(function() return vlc.input.item():duration() end)
+  if ok2 and ok3 and tonumber(pos) and tonumber(dur) and tonumber(dur) > 0 then return tonumber(pos) * tonumber(dur) end
+  return 0
+end
 local function server_alive(dir)
   local r = os.execute("kill -0 $(cat " .. q(dir .. "/lock") .. " 2>/dev/null) 2>/dev/null")
   return r == 0 or r == true
@@ -58,7 +66,8 @@ local function process(src, orig_id)
   if not server_alive(dir) then
     os.remove(dir .. "/ready")
     os.remove(dir .. "/failed")
-    os.execute("(nice -n 19 " .. CMD .. " --serve --threads " .. THREADS .. " " .. q(src) .. " " .. q(dir)
+    os.execute("(nice -n 19 " .. CMD .. " --serve --threads " .. THREADS
+      .. " --start " .. string.format("%.1f", current_seconds()) .. " " .. q(src) .. " " .. q(dir)
       .. " || touch " .. q(dir .. "/failed") .. ") >" .. q(dir .. "/log.txt") .. " 2>&1 &")
   end
 
@@ -78,11 +87,10 @@ local function process(src, orig_id)
   if f then f:close() end
   if not port then return end
 
+  local target = current_seconds()      -- where the viewer is right now
+  log(string.format("switching at t=%.1fs", target))
   local opts = {}
-  local okt, t = pcall(function() return vlc.var.get(vlc.object.input(), "time") end)
-  if okt and tonumber(t) and tonumber(t) > 2000000 then
-    opts = { "start-time=" .. string.format("%.2f", tonumber(t) / 1000000) }
-  end
+  if target > 2 then opts = { "start-time=" .. string.format("%.2f", target) } end
 
   vlc.playlist.add({ { path = "http://127.0.0.1:" .. port .. "/playlist.m3u8", name = base .. " [no music]", options = opts } })
   pcall(function()
@@ -90,6 +98,24 @@ local function process(src, orig_id)
     vlc.playlist.gotoitem(pl.children[#pl.children].id)
   end)
   pcall(vlc.playlist.delete, orig_id)
+
+  -- make sure we resume where we were (start-time is not honored everywhere)
+  if target > 2 then
+    local seeks = 0
+    for _ = 1, 80 do
+      sleep(0.25)
+      local item = vlc.input.item()
+      local on_stream = item and (item:uri() or ""):find("127.0.0.1", 1, true)
+      local okc, cur = pcall(function() return vlc.var.get(vlc.object.input(), "time") end)
+      if on_stream and okc and tonumber(cur) then
+        if tonumber(cur) / 1000000 >= target - 3 then break end
+        if seeks >= 3 then break end
+        seeks = seeks + 1
+        pcall(function() vlc.var.set(vlc.object.input(), "time", math.floor(target * 1000000)) end)
+        log(string.format("seek to %.1fs (was %.1fs)", target, tonumber(cur) / 1000000))
+      end
+    end
+  end
   osd("Musicless on")
 end
 

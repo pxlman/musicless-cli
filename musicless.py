@@ -296,6 +296,7 @@ def serve(a):
     try:
         job = Job(a, out)
         job.segs = plan_segments(a, out, job.vcodec)
+        job.playhead = next((i for i, (_, st, en) in enumerate(job.segs) if en > a.start), 0)
         signal.signal(signal.SIGTERM, lambda *_: setattr(job, "stopping", True))
         threading.Thread(target=job.worker, daemon=True).start()
         server = Server(("127.0.0.1", 0), Handler)
@@ -321,6 +322,7 @@ def main():
     ap.add_argument("output")
     ap.add_argument("--serve", action="store_true", help="output is a cache dir; serve an HLS stream on localhost")
     ap.add_argument("--chunk", type=float, default=20.0, help="chunk length in seconds (serve mode)")
+    ap.add_argument("--start", type=float, default=0.0, help="start cleaning from this playback time (seconds)")
     ap.add_argument("--lookahead", type=float, default=90.0, help="only clean this far ahead of the playhead")
     ap.add_argument("--wait", type=float, default=3.0, help="max seconds to wait for a chunk being cleaned")
     ap.add_argument("--idle", type=float, default=1800.0, help="exit after this many idle seconds")
