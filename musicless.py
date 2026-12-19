@@ -61,12 +61,27 @@ def make_separator(model_dir, threads):
 
 def separate(sp, wav_path):
     samples, sr = sf.read(wav_path, dtype="float32", always_2d=True)
+    if samples.shape[0] == 0:
+        raise ValueError(f"Empty audio decoded from {wav_path}")
     out = sp.process(sample_rate=sr, samples=np.ascontiguousarray(samples.T))
     return np.transpose(out.stems[0].data), out.sample_rate  # (samples, channels)
 
 
-def decode(src, wav, start=None, dur=None):
-    args = []
+def net_args(a):
+    net = []
+    if re.match(r"https?://", a.input) and ".m3u8" not in a.input.lower():
+        net += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_at_eof", "1", "-reconnect_delay_max", "5"]
+    hdrs = list(getattr(a, "header", None) or [])
+    has_ua = any(h.lower().startswith("user-agent:") for h in hdrs)
+    if getattr(a, "user_agent", None) and not has_ua:
+        net += ["-user_agent", a.user_agent]
+    if hdrs:
+        net += ["-headers", "".join(h + "\r\n" for h in hdrs)]
+    return net
+
+
+def decode(src, wav, start=None, dur=None, net=()):
+    args = list(net)
     if start is not None:
         args += ["-ss", f"{start:.3f}", "-t", f"{dur:.3f}"]
     ffmpeg(*args, "-i", src, "-vn", "-ar", str(SR), "-ac", "2", wav)
@@ -100,7 +115,7 @@ def write_atomic(path, text):
 def plan_segments(a, out, vcodec):
     """Returns [(video_segment_path_or_None, start, end)]."""
     if not vcodec:
-        total = float(probe(a.input, "-show_entries", "format=duration"))
+        total = a.duration if a.duration else float(probe(a.input, *net_args(a), "-show_entries", "format=duration"))
         n = max(1, math.ceil(total / a.chunk))
         return [(None, i * a.chunk, min(total, (i + 1) * a.chunk)) for i in range(n)]
 
@@ -133,7 +148,8 @@ def pid_alive(pid):
 class Job:
     def __init__(self, a, out):
         self.a, self.out = a, out
-        self.vcodec = video_codec(a.input)
+        self.net = net_args(a)
+        self.vcodec = None if a.audio_only else video_codec(a.input)
         self.venc = ["-c:v", "copy"] if self.vcodec in TS_VIDEO_CODECS else \
             ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
         self.segs = []
@@ -144,6 +160,8 @@ class Job:
         self.stopping = False
         self.last_req = time.time()
         self.locks = collections.defaultdict(threading.Lock)
+        self.served_orig = set()
+        self.worker_alive = True
 
     def clean_path(self, i):
         return os.path.join(self.out, f"clean_{i:05d}.ts")
@@ -171,10 +189,10 @@ class Job:
         if wav:
             args += ["-i", wav]
         else:
-            args += ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", self.a.input]
+            args += [*self.net, "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", self.a.input]
         maps += ["-map", f"{n}:a:0"]
         ffmpeg(*args, *maps, "-c:a", "aac", "-b:a", "192k", "-ar", str(SR), "-ac", "2",
-               "-output_ts_offset", f"{start:.3f}", "-f", "mpegts", dst + ".tmp")
+               "-muxdelay", "0", "-muxpreload", "0", "-output_ts_offset", f"{start:.3f}", "-f", "mpegts", dst + ".tmp")
         os.replace(dst + ".tmp", dst)
 
     def get_segment(self, i):
@@ -185,13 +203,13 @@ class Job:
             self.last_i = i
             self.playhead = i
             self.cv.notify_all()
-            if not os.path.exists(clean) and sequential:   # after a seek or at start: never wait
-                if self.working is None:       # idle separator: give it a moment to pick this chunk
-                    self.cv.wait(0.15)
-                if self.working == i:          # being cleaned right now: wait for it
-                    deadline = time.time() + self.a.wait
-                    while not os.path.exists(clean) and self.working == i and time.time() < deadline:
-                        self.cv.wait(0.1)
+            if not os.path.exists(clean) and sequential and self.worker_alive:
+                deadline = time.time() + self.a.wait
+                while not os.path.exists(clean) and not self.stopping and self.worker_alive and time.time() < deadline:
+                    self.cv.wait(0.1)
+            if not os.path.exists(clean):
+                self.served_orig.add(i)
+                self.cv.notify_all()
         if os.path.exists(clean):
             return clean
         orig = self.orig_path(i)
@@ -224,7 +242,12 @@ class Job:
         look = max(1, math.ceil(self.a.lookahead / self.a.chunk))
         with self.cv:
             while not self.stopping:
-                for i in range(self.playhead, min(len(self.segs), self.playhead + look)):
+                end = min(len(self.segs), self.playhead + look)
+                for i in range(self.playhead, end):
+                    if i not in self.served_orig and not os.path.exists(self.clean_path(i)):
+                        self.working = i
+                        return i
+                for i in range(self.playhead, end):
                     if not os.path.exists(self.clean_path(i)):
                         self.working = i
                         return i
@@ -236,6 +259,9 @@ class Job:
             sp = make_separator(self.a.model_dir, self.a.threads)
         except Exception:
             traceback.print_exc()
+            with self.cv:
+                self.worker_alive = False
+                self.cv.notify_all()
             return
         with tempfile.TemporaryDirectory() as tmp:
             wav_in, wav_out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "voices.wav")
@@ -246,7 +272,7 @@ class Job:
                 try:
                     _, start, end = self.segs[i]
                     s0 = max(0.0, start - PAD)
-                    decode(self.a.input, wav_in, s0, (end + PAD) - s0)
+                    decode(self.a.input, wav_in, s0, (end + PAD) - s0, net=self.net)
                     vocals, sr = separate(sp, wav_in)
                     lead = int(round((start - s0) * sr))
                     sf.write(wav_out, vocals[lead:lead + int(round((end - start) * sr))], samplerate=sr)
@@ -325,7 +351,8 @@ def serve(a):
         job.playhead = next((i for i, (_, st, en) in enumerate(job.segs) if en > a.start), 0)
         signal.signal(signal.SIGTERM, lambda *_: setattr(job, "stopping", True))
         threading.Thread(target=job.worker, daemon=True).start()
-        threading.Thread(target=job.prebuild, daemon=True).start()
+        if not (a.audio_only and re.match(r"https?://", a.input)):
+            threading.Thread(target=job.prebuild, daemon=True).start()
         server = Server(("127.0.0.1", 0), Handler)
         server.job = job
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -370,6 +397,7 @@ class Live:
         self.has_video, self.afmt = None, ("aac", 44100, 2)
         self.proc = None
         self.port = 0
+        self.proc_k = 0
 
     # ---- ingest: copy the stream into short .ts chunks
     def ingest(self):
@@ -385,7 +413,9 @@ class Live:
         k, quick_fails = 0, 0
         while not self.stopping:
             t0 = time.time()
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", *net, "-i", a.input,
+            pace = ["-re"] if a.pace else []
+            seek = ["-ss", f"{a.start:.3f}"] if (a.start > 0 and k == 0) else []
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", *net, *pace, *seek, "-i", a.input,
                    "-map", "0:v:0?", "-map", "0:a:0", "-c", "copy", "-muxdelay", "0", "-muxpreload", "0",
                    "-f", "segment", "-segment_time", str(a.chunk), "-segment_format", "mpegts",
                    "-segment_start_number", str(k), os.path.join(self.ing, "in_%06d.ts")]
@@ -439,11 +469,23 @@ class Live:
             wav_in, wav_full, wav_out = (os.path.join(tmp, n) for n in ("in.wav", "full.wav", "out.wav"))
             while not self.stopping:
                 with self.cv:
+                    if k < len(self.pub):
+                        k = len(self.pub)
+                        tail = None
+                    self.proc_k = k
                     while k >= len(self.segs) and not self.ended and not self.stopping:
                         self.cv.wait(0.5)
+                        if k < len(self.pub):
+                            k = len(self.pub)
+                            tail = None
+                            self.proc_k = k
                     if self.stopping or k >= len(self.segs):
                         return
                     seg = self.segs[k]
+                if not os.path.exists(seg["path"]):
+                    tail = None
+                    k += 1
+                    continue
                 try:
                     decode(seg["path"], wav_in)
                     x, sr = sf.read(wav_in, dtype="float32", always_2d=True)
@@ -467,11 +509,12 @@ class Live:
                     print(f"cleaned chunk {k}", flush=True)
                 except Exception:
                     traceback.print_exc()
+                    tail = None
                 k += 1
 
     # ---- publishing: clean if ready, else original once the deadline passes
     def publisher(self):
-        n = 0
+        n, pruned = 0, 0
         while not self.stopping:
             with self.cv:
                 while True:
@@ -494,10 +537,12 @@ class Live:
                 first = len(self.pub) == 1
             if first:
                 write_atomic(os.path.join(self.out, "ready"), str(self.port))
-            old = n - 40  # keep disk use bounded
-            for p in (os.path.join(self.ing, f"in_{old:06d}.ts"), os.path.join(self.cl, f"c_{old:06d}.ts")):
-                if old >= 0 and os.path.exists(p):
-                    os.remove(p)
+            limit = min(n - max(40, self.a.window + 10), self.proc_k - 1)
+            while pruned <= limit:
+                for p in (os.path.join(self.ing, f"in_{pruned:06d}.ts"), os.path.join(self.cl, f"c_{pruned:06d}.ts")):
+                    if os.path.exists(p):
+                        os.remove(p)
+                pruned += 1
             n += 1
 
     def playlist(self):
@@ -580,16 +625,310 @@ def live(a):
                 os.remove(f)
 
 
+def pipe_mode(a):
+    """Real-time PCM filter: raw stereo float32le @ 44100 Hz with fixed delay and managed audio I/O."""
+    block = int(round(SR * 0.02))       # 20 ms = 882 exact frames
+    bbytes = block * 2 * 4              # stereo float32le
+    hop_b, past_b, fut_b = 40, 20, 15   # 0.80s hop, 0.40s past, 0.30s future (1.50s total)
+    fade_n = int(round(SR * 0.04))      # 40 ms raised-cosine crossfade (1764 frames)
+    ramp_n = int(round(SR * 0.005))     # 5 ms click-free mute/unmute ramp
+    prefill_b = 4                       # 80 ms deterministic playback cushion
+    delay_b = max(hop_b + fut_b + 20, int(round(a.delay / 0.02)))
+
+    def plog(msg):
+        print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+    sp = make_separator(a.model_dir, a.threads)
+    if a.pidfile:
+        write_atomic(a.pidfile, str(os.getpid()))
+
+    lock = threading.Lock()
+    cv = threading.Condition(lock)
+    raw_blocks, clean_blocks = {}, {}
+    w_idx, flush_until, gen = 0, 0, 0
+    stopping, flush_req, reset_req, reset_reason = False, False, False, ""
+    zeros = np.zeros((block, 2), dtype=np.float32)
+    zbytes = zeros.tobytes()
+    hann_in = (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))[:, None]
+    ramp_in = np.linspace(0.0, 1.0, ramp_n, dtype=np.float32)[:, None]
+
+    def on_flush(*_):
+        nonlocal flush_req
+        flush_req = True
+
+    def on_reset(*_):
+        nonlocal reset_req, reset_reason
+        reset_req = True
+        reset_reason = "SIGUSR2"
+
+    def on_stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGUSR1, on_flush)
+    signal.signal(signal.SIGUSR2, on_reset)
+    signal.signal(signal.SIGTERM, on_stop)
+
+    def open_io():
+        if not a.sink:
+            return None, None, sys.stdin.buffer, sys.stdout.buffer
+        if a.backend == "pipewire":
+            cap_cmd = [
+                "pw-cat", "--record", "--raw", "--format", "f32",
+                "--rate", str(SR), "--channels", "2", "--target", a.sink,
+                "--latency", "50ms",
+                "-P", "{ stream.capture.sink=true }", "-",
+            ]
+            play_cmd = [
+                "pw-cat", "--playback", "--raw", "--format", "f32",
+                "--rate", str(SR), "--channels", "2",
+                "--latency", "100ms", "-",
+            ]
+        else:
+            cap_cmd = [
+                "parec", "-d", f"{a.sink}.monitor",
+                f"--rate={SR}", "--channels=2", "--format=float32le",
+                "--latency-msec=60", "--process-time-msec=20",
+            ]
+            play_cmd = [
+                "pacat", f"--rate={SR}", "--channels=2", "--format=float32le",
+                "--latency-msec=100", "--process-time-msec=20",
+            ]
+        cap = subprocess.Popen(cap_cmd, stdout=subprocess.PIPE)
+        play = subprocess.Popen(play_cmd, stdin=subprocess.PIPE)
+        try:
+            play.stdin.write(zbytes * prefill_b)
+            play.stdin.flush()
+        except BrokenPipeError:
+            pass
+        return cap, play, cap.stdout, play.stdin
+
+    def close_io(cap, play):
+        for proc, stream in ((cap, "stdout"), (play, "stdin")):
+            if not proc:
+                continue
+            try:
+                getattr(proc, stream).close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    def worker():
+        nxt, prev_over, my_gen = 0, None, -1
+        logged_first = False
+        while True:
+            with cv:
+                if gen != my_gen:
+                    my_gen = gen
+                    nxt, prev_over = 0, None
+                while not stopping and gen == my_gen and w_idx < nxt + hop_b + fut_b:
+                    cv.wait(0.05)
+                if stopping:
+                    return
+                if gen != my_gen:
+                    continue
+                play_idx = w_idx - delay_b
+                min_nxt = max(play_idx + 2, flush_until)
+                if nxt < min_nxt:
+                    nxt = min_nxt
+                    prev_over = None
+                    if w_idx < nxt + hop_b + fut_b:
+                        continue
+                if a.bypass_file and os.path.exists(a.bypass_file):
+                    nxt += hop_b
+                    prev_over = None
+                    continue
+                fl = flush_until
+                ctx_list = [
+                    zeros if idx < fl else raw_blocks.get(idx, zeros)
+                    for idx in range(nxt - past_b, nxt + hop_b + fut_b)
+                ]
+                cur = nxt
+            ctx = np.concatenate(ctx_list, axis=0)
+            hop_n = hop_b * block
+            if float(np.max(np.abs(ctx))) < 1e-4:
+                seg = np.zeros((hop_n + fade_n, 2), dtype=np.float32)
+            else:
+                t_inf = time.monotonic()
+                try:
+                    out = sp.process(sample_rate=SR, samples=np.ascontiguousarray(ctx.T))
+                    voc = np.transpose(out.stems[0].data)
+                    need = past_b * block + hop_n + fade_n
+                    if len(voc) < need:
+                        voc = np.pad(voc, ((0, need - len(voc)), (0, 0)))
+                    seg = np.ascontiguousarray(voc[past_b * block:need], dtype=np.float32)
+                    dt = time.monotonic() - t_inf
+                    if not logged_first or dt > 0.70:
+                        logged_first = True
+                        plog(f"separated {hop_b * 0.02:.2f}s chunk in {dt:.2f}s")
+                except Exception:
+                    traceback.print_exc(file=sys.stderr)
+                    seg = ctx[past_b * block:past_b * block + hop_n + fade_n].copy()
+            if prev_over is not None:
+                seg[:fade_n] = prev_over * (1.0 - hann_in) + seg[:fade_n] * hann_in
+            prev_over = seg[hop_n:hop_n + fade_n].copy()
+            with cv:
+                if gen != my_gen:
+                    continue
+                for k in range(hop_b):
+                    clean_blocks[cur + k] = seg[k * block:(k + 1) * block]
+            nxt = cur + hop_b
+
+    threading.Thread(target=worker, daemon=True).start()
+    cap, play, stdin, stdout = open_io()
+    plog(f"Pipe ready (backend={a.backend}, delay={delay_b * 0.02:.2f}s, headroom={(delay_b - hop_b - fut_b) * 0.02:.2f}s)")
+
+    was_silent, was_paused, saw_audio = True, False, False
+    misses, last_miss_log = 0, 0.0
+    try:
+        while not stopping:
+            if reset_req:
+                reason = reset_reason or "unknown"
+                reset_req, reset_reason = False, ""
+                was_silent, saw_audio = True, False
+                if a.sink:
+                    close_io(cap, play)
+                    with cv:
+                        gen += 1
+                        raw_blocks.clear()
+                        clean_blocks.clear()
+                        w_idx = 0
+                        flush_until = 0
+                        flush_req = False
+                        cv.notify_all()
+                    cap, play, stdin, stdout = open_io()
+                    plog(f"Audio I/O reset ({reason})")
+                    continue
+                else:
+                    with cv:
+                        flush_until = max(flush_until, w_idx)
+                        cv.notify_all()
+
+            buf = bytearray()
+            eof = False
+            while len(buf) < bbytes:
+                chunk = stdin.read(bbytes - len(buf))
+                if not chunk:
+                    eof = True
+                    break
+                buf.extend(chunk)
+            if stopping:
+                break
+            if eof:
+                if a.sink:
+                    plog("Capture stream ended; reconnecting...")
+                    time.sleep(0.2)
+                    reset_reason = "capture-eof"
+                    reset_req = True
+                    continue
+                break
+
+            paused_now = bool(a.pause_file and os.path.exists(a.pause_file))
+            if paused_now != was_paused:
+                was_paused = paused_now
+                plog(f"pipe pause={paused_now}")
+            if paused_now:
+                was_silent = True
+                with cv:
+                    if flush_req:
+                        flush_req = False
+                        flush_until = max(flush_until, w_idx)
+                        cv.notify_all()
+                try:
+                    stdout.write(zbytes)
+                    stdout.flush()
+                except BrokenPipeError:
+                    if a.sink and not stopping:
+                        reset_reason = "playback-eof"
+                        reset_req = True
+                        continue
+                    break
+                continue
+
+            arr = np.frombuffer(buf, dtype=np.float32).reshape(block, 2).copy()
+            if not saw_audio and float(np.max(np.abs(arr))) >= 1e-4:
+                saw_audio = True
+                plog("first non-silent audio captured from sink")
+
+            silent_now = False
+            with cv:
+                idx = w_idx
+                raw_blocks[idx] = arr
+                w_idx += 1
+                if flush_req:
+                    flush_req = False
+                    flush_until = max(flush_until, w_idx)
+                    saw_audio = False
+                cv.notify_all()
+                r_idx = idx - delay_b
+                if r_idx < 0 or r_idx < flush_until:
+                    out_arr = zeros
+                    silent_now = True
+                elif a.bypass_file and os.path.exists(a.bypass_file):
+                    out_arr = raw_blocks.get(r_idx, zeros)
+                else:
+                    out_arr = clean_blocks.get(r_idx)
+                    if out_arr is None:
+                        misses += 1
+                        now = time.monotonic()
+                        if now - last_miss_log >= 5.0:
+                            last_miss_log = now
+                            plog(f"Worker behind: {misses} fallback blocks")
+                        out_arr = raw_blocks.get(r_idx, zeros)
+                drop = r_idx - past_b - 50
+                raw_blocks.pop(drop, None)
+                clean_blocks.pop(drop, None)
+
+            if not silent_now and was_silent:
+                out_arr = out_arr.copy()
+                out_arr[:ramp_n] *= ramp_in
+            was_silent = silent_now
+
+            try:
+                stdout.write(out_arr.tobytes())
+                stdout.flush()
+            except BrokenPipeError:
+                if a.sink and not stopping:
+                    plog("Playback stream ended; reconnecting...")
+                    time.sleep(0.2)
+                    reset_reason = "playback-eof"
+                    reset_req = True
+                    continue
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        with cv:
+            stopping = True
+            cv.notify_all()
+        close_io(cap, play)
+        if a.pidfile and os.path.exists(a.pidfile):
+            os.remove(a.pidfile)
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("input")
-    ap.add_argument("output")
+    ap.add_argument("input", nargs="?")
+    ap.add_argument("output", nargs="?")
+    ap.add_argument("--pipe", action="store_true", help="real-time PCM filter: raw stereo float32le @ 44100 Hz stdin -> stdout")
+    ap.add_argument("--bypass-file", default=None, help="pipe: bypass separation while this file exists")
+    ap.add_argument("--pause-file", default=None, help="pipe: freeze buffer and output silence while this file exists")
+    ap.add_argument("--sink", default=None, help="pipe: manage capture/playback directly for this virtual sink")
+    ap.add_argument("--backend", choices=["pipewire", "pulse", "stdio"], default="stdio", help="pipe: audio I/O backend")
+    ap.add_argument("--pidfile", default=None, help="pipe: write worker PID here (SIGUSR1 flushes buffer)")
     ap.add_argument("--live", action="store_true", help="input is a live stream URL; output is a cache dir")
-    ap.add_argument("--delay", type=float, default=12.0, help="live: seconds to wait for a chunk to be cleaned before using the original")
+    ap.add_argument("--delay", type=float, default=None, help="live/pipe: delay in seconds (default 12 live, 3.5 pipe)")
     ap.add_argument("--window", type=int, default=6, help="live: chunks kept in the playlist")
+    ap.add_argument("--pace", action="store_true", help="live: read input at 1x realtime (for HTTP VOD streams)")
     ap.add_argument("--header", action="append", default=[], help='live: extra HTTP header, e.g. "Referer: https://..."')
     ap.add_argument("--user-agent", default=None, help="live: HTTP user agent")
     ap.add_argument("--serve", action="store_true", help="output is a cache dir; serve an HLS stream on localhost")
+    ap.add_argument("--audio-only", action="store_true", help="serve: audio-only HLS stream (fast startup, attach as external track)")
+    ap.add_argument("--duration", type=float, default=None, help="serve: total media duration in seconds (skips ffprobe)")
     ap.add_argument("--chunk", type=float, default=None, help="chunk length in seconds (default 20, live 6)")
     ap.add_argument("--start", type=float, default=0.0, help="start cleaning from this playback time (seconds)")
     ap.add_argument("--lookahead", type=float, default=90.0, help="only clean this far ahead of the playhead")
@@ -598,10 +937,17 @@ def main():
     ap.add_argument("--model-dir", default=os.path.expanduser("~/.cache/musicless"))
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
     a = ap.parse_args()
+    if a.delay is None:
+        a.delay = 2.2 if a.pipe else 12.0
     if a.chunk is None:
         a.chunk = 6.0 if a.live else 20.0
     if a.idle is None:
         a.idle = 300.0 if a.live else 1800.0
+    if a.pipe:
+        pipe_mode(a)
+        return
+    if not a.input or not a.output:
+        ap.error("input and output are required unless --pipe is set")
     (live if a.live else serve if a.serve else convert)(a)
 
 
