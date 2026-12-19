@@ -4,6 +4,9 @@
 -- is ready, and uses the original audio otherwise:  clean[i] ? clean[i] : original[i]
 local CMD     = "musicless"      -- absolute path if not in VLC's PATH
 local THREADS = 2                -- fewer threads = less noticeable load
+-- extra arguments for network streams, e.g. '--header "Referer: https://example.com/" --user-agent "Mozilla/5.0"'
+local LIVE_ARGS = ""
+local LIVE_SCHEMES = { http=1, https=1, rtmp=1, rtsp=1, mms=1, mmsh=1 }
 local EXTS = { mp4=1, mkv=1, mov=1, webm=1, avi=1, m4v=1, ts=1, flv=1, wmv=1, mpg=1, mpeg=1,
                mp3=1, m4a=1, flac=1, wav=1, ogg=1, opus=1, aac=1 }
 
@@ -51,7 +54,7 @@ end
 function descriptor()
   return {
     title = "Musicless",
-    version = "0.5",
+    version = "0.6",
     shortdesc = "Remove music automatically",
     description = "Tick to enable: plays a stream with music-free chunks where ready, original audio otherwise",
     capabilities = { "input-listener", "playing-listener" },
@@ -119,6 +122,39 @@ local function process(src, orig_id)
   osd("Musicless on")
 end
 
+local function process_live(uri, orig_id)
+  local dir = cache_dir() .. "/live_" .. djb2(uri)
+  os.execute("mkdir -p " .. q(dir))
+  if not server_alive(dir) then
+    os.remove(dir .. "/ready")
+    os.remove(dir .. "/failed")
+    os.execute("(nice -n 19 " .. CMD .. " --live --threads " .. THREADS .. " " .. LIVE_ARGS .. " " .. q(uri) .. " " .. q(dir)
+      .. " || touch " .. q(dir .. "/failed") .. ") >" .. q(dir .. "/log.txt") .. " 2>&1 &")
+  end
+  osd("Musicless: preparing the stream (original keeps playing)")
+  local waited = 0
+  while not exists(dir .. "/ready") do
+    if not active or dying() then return end
+    if exists(dir .. "/failed") then osd("Musicless failed, see " .. dir .. "/log.txt") return end
+    if vlc.playlist.current() ~= orig_id then return end
+    if waited > 180 then osd("Musicless timed out, see " .. dir .. "/log.txt") return end
+    sleep(0.5)
+    waited = waited + 0.5
+  end
+  local f = io.open(dir .. "/ready", "r")
+  local port = f and f:read("*l") or nil
+  if f then f:close() end
+  if not port then return end
+  log("live switch to port " .. port)
+  vlc.playlist.add({ { path = "http://127.0.0.1:" .. port .. "/live.m3u8", name = "[no music] live stream" } })
+  pcall(function()
+    local pl = vlc.playlist.get("playlist", false)
+    vlc.playlist.gotoitem(pl.children[#pl.children].id)
+  end)
+  pcall(vlc.playlist.delete, orig_id)
+  osd("Musicless on (live, a few seconds behind)")
+end
+
 local function handle()
   if not active or busy then return end
   local item
@@ -131,13 +167,22 @@ local function handle()
   local id = vlc.playlist.current()
   if id == last_id then return end
   local uri = item:uri()
-  if not uri or not uri:match("^file://") then return end
-  local src = vlc.strings.decode_uri((uri:gsub("^file://", "")))
-  local ext = (src:match("%.([^./]+)$") or ""):lower()
-  if not EXTS[ext] then return end
+  if not uri then return end
+  local scheme = (uri:match("^(%a+)://") or ""):lower()
+  local job
+  if scheme == "file" then
+    local src = vlc.strings.decode_uri((uri:gsub("^file://", "")))
+    local ext = (src:match("%.([^./]+)$") or ""):lower()
+    if not EXTS[ext] then return end
+    job = function() return process(src, id) end
+  elseif LIVE_SCHEMES[scheme] and not uri:find("127.0.0.1", 1, true) then
+    job = function() return process_live(uri, id) end
+  else
+    return
+  end
   last_id = id
   busy = true
-  local ok, err = pcall(process, src, id)
+  local ok, err = pcall(job)
   busy = false
   if not ok then log(err) osd("Musicless error: " .. tostring(err)) end
 end
