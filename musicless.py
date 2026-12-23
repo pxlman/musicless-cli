@@ -662,12 +662,15 @@ def _ensure_download(url, dest, sha256=None):
 
 
 class TigerSeparator:
-    """TIGER-DnR (audiojs/tiger-dnr) INT8 ONNX separator: always keeps dialogue + sfx."""
+    """TIGER-DnR (audiojs/tiger-dnr) INT8 ONNX separator: always keeps dialogue + sfx.
+    Uses single-pass mono inference + stereo Wiener masking and 10s hops (~5x faster offline).
+    """
     N_FFT = 2048
     HOP = 512
     PAD = 1024
     SEG_LEN = 529200    # 12.0s @ 44.1 kHz -> 1034 STFT frames
-    STEP_LEN = 176400   # 4.0s hop for chunks > 12s
+    STEP_LEN = 441000   # 10.0s hop -> 2.0s raised-cosine overlap
+    OV_LEN = 88200
     N_FRAMES = 1034
 
     def __init__(self, model_path, threads):
@@ -680,6 +683,7 @@ class TigerSeparator:
         self.in_name = self.sess.get_inputs()[0].name
         self.out_name = self.sess.get_outputs()[0].name
         self.win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(self.N_FFT, dtype=np.float64) / self.N_FFT)).astype(np.float32)
+        self.fade = (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, self.OV_LEN, dtype=np.float32))).astype(np.float32)
         self.out_len = self.N_FFT + (self.N_FRAMES - 1) * self.HOP
         w2 = self.win * self.win
         win_sq = np.zeros(self.out_len, dtype=np.float32)
@@ -688,70 +692,81 @@ class TigerSeparator:
             win_sq[s:s + self.N_FFT] += w2
         self.win_sq_trim = np.maximum(win_sq[self.PAD:self.PAD + self.SEG_LEN], 1e-8)
 
-    def _stft(self, x):
+    def _stft_c(self, x):
         xp = np.pad(x.astype(np.float32, copy=False), (self.PAD, self.PAD), mode="reflect")
         strides = (xp.strides[0] * self.HOP, xp.strides[0])
         frames = np.lib.stride_tricks.as_strided(xp, shape=(self.N_FRAMES, self.N_FFT), strides=strides)
-        spec = np.fft.rfft(frames * self.win, n=self.N_FFT, axis=1).T
-        out = np.empty((1, 2, self.N_FFT // 2 + 1, self.N_FRAMES), dtype=np.float32)
-        out[0, 0] = spec.real
-        out[0, 1] = spec.imag
-        return out
+        return np.fft.rfft(frames * self.win, n=self.N_FFT, axis=1).T.astype(np.complex64)
 
-    def _istft(self, re, im):
-        spec = (re.astype(np.float32) + 1j * im.astype(np.float32)).T
-        frames = np.fft.irfft(spec, n=self.N_FFT, axis=1).astype(np.float32) * self.win
+    def _istft_c(self, spec):
+        frames = np.fft.irfft(spec.T, n=self.N_FFT, axis=1).astype(np.float32) * self.win
         y = np.zeros(self.out_len, dtype=np.float32)
         for i in range(self.N_FRAMES):
             s = i * self.HOP
             y[s:s + self.N_FFT] += frames[i]
         return y[self.PAD:self.PAD + self.SEG_LEN] / self.win_sq_trim
 
-    def _run_segment(self, seg):
-        mix_spec = self._stft(seg)
-        stems_spec = self.sess.run([self.out_name], {self.in_name: mix_spec})[0]
+    def _run_segment(self, seg_lr):
+        mono = seg_lr.mean(axis=0)
+        spec_m = self._stft_c(mono)
+        inp = np.empty((1, 2, self.N_FFT // 2 + 1, self.N_FRAMES), dtype=np.float32)
+        inp[0, 0] = spec_m.real
+        inp[0, 1] = spec_m.imag
+        stems = self.sess.run([self.out_name], {self.in_name: inp})[0]
         # Channels: [dialogue_re, dialogue_im, music_re, music_im, effects_re, effects_im]
-        keep_re = stems_spec[0, 0] + stems_spec[0, 4]
-        keep_im = stems_spec[0, 1] + stems_spec[0, 5]
-        return self._istft(keep_re, keep_im)
-
-    def _process_mono(self, mono):
-        n = len(mono)
-        if n <= self.SEG_LEN:
-            seg = np.zeros(self.SEG_LEN, dtype=np.float32)
-            seg[:n] = mono
-            return self._run_segment(seg)[:n]
-        out = np.zeros(n, dtype=np.float32)
-        weight = np.zeros(n, dtype=np.float32)
-        pos = 0
-        while pos < n:
-            end = min(pos + self.SEG_LEN, n)
-            seg = np.zeros(self.SEG_LEN, dtype=np.float32)
-            seg[:end - pos] = mono[pos:end]
-            y = self._run_segment(seg)
-            out[pos:end] += y[:end - pos]
-            weight[pos:end] += 1.0
-            if end == n:
-                break
-            pos += self.STEP_LEN
-        return out / np.maximum(weight, 1.0)
+        keep_re = stems[0, 0] + stems[0, 4]
+        keep_im = stems[0, 1] + stems[0, 5]
+        if seg_lr.shape[0] == 1:
+            return self._istft_c(keep_re + 1j * keep_im)[None, :]
+        if np.allclose(seg_lr[0], seg_lr[1], atol=1e-6):
+            y = self._istft_c(keep_re + 1j * keep_im)
+            return np.stack([y, y], axis=0)
+        mus_re, mus_im = stems[0, 2], stems[0, 3]
+        keep_pow = keep_re * keep_re + keep_im * keep_im
+        mus_pow = mus_re * mus_re + mus_im * mus_im
+        mask = (keep_pow / (keep_pow + mus_pow + 1e-8)).astype(np.float32)
+        out_l = self._istft_c(self._stft_c(seg_lr[0]) * mask)
+        out_r = self._istft_c(self._stft_c(seg_lr[1]) * mask)
+        return np.stack([out_l, out_r], axis=0)
 
     def process(self, sample_rate, samples):
         from types import SimpleNamespace
         arr = np.asarray(samples, dtype=np.float32)
         if arr.ndim == 1:
             arr = np.stack([arr, arr], axis=0)
-        if arr.shape[0] == 2 and np.allclose(arr[0], arr[1], atol=1e-6):
-            ch = self._process_mono(arr[0])
-            keep = np.stack([ch, ch], axis=0)
+        c, n = arr.shape
+        if n <= self.SEG_LEN:
+            seg = np.zeros((c, self.SEG_LEN), dtype=np.float32)
+            seg[:, :n] = arr
+            keep = self._run_segment(seg)[:, :n]
         else:
-            keep = np.stack([self._process_mono(arr[c]) for c in range(arr.shape[0])], axis=0)
+            keep = np.zeros((c, n), dtype=np.float32)
+            wsum = np.zeros(n, dtype=np.float32)
+            pos = 0
+            while pos < n:
+                end = min(pos + self.SEG_LEN, n)
+                seg_n = end - pos
+                seg = np.zeros((c, self.SEG_LEN), dtype=np.float32)
+                seg[:, :seg_n] = arr[:, pos:end]
+                y = self._run_segment(seg)[:, :seg_n]
+                w = np.ones(seg_n, dtype=np.float32)
+                if pos > 0:
+                    fl = min(self.OV_LEN, seg_n)
+                    w[:fl] *= self.fade[:fl]
+                if end < n:
+                    fl = min(self.OV_LEN, seg_n)
+                    w[-fl:] *= (1.0 - self.fade[:fl])
+                keep[:, pos:end] += y * w[None, :]
+                wsum[pos:end] += w
+                if end == n:
+                    break
+                pos += self.STEP_LEN
+            keep /= np.maximum(wsum[None, :], 1e-6)
         music = arr - keep
         return SimpleNamespace(
             stems=[SimpleNamespace(data=keep), SimpleNamespace(data=music)],
             sample_rate=sample_rate,
         )
-
 
 def make_separator(model_dir, threads, model="spleeter", uvr_model="UVR_MDXNET_9482.onnx"):
     from pathlib import Path
@@ -784,13 +799,17 @@ def pipe_mode(a):
     block = int(round(SR * 0.02))       # 20 ms = 882 exact frames
     bbytes = block * 2 * 4              # stereo float32le
     if a.model == 'tiger':
-        hop_b, past_b, fut_b = 200, 100, 100  # 4.00s hop, 2.00s past, 2.00s future (8.0s inside 12s graph)
+        print('Warning: --model tiger is ~4x slower than real-time on CPU; best used for offline files.', file=sys.stderr, flush=True)
+        hop_b, past_b, fut_b = 200, 100, 100  # 4.00s hop, 2.00s past, 2.00s future
+    elif a.model == 'uvr':
+        hop_b, past_b, fut_b = 140, 35, 30    # 2.80s hop, 0.70s past, 0.60s future (4.10s = 1 MDX-Net window)
     else:
         hop_b, past_b, fut_b = 40, 20, 15     # 0.80s hop, 0.40s past, 0.30s future (1.50s total)
     fade_n = int(round(SR * 0.04))      # 40 ms raised-cosine crossfade (1764 frames)
     ramp_n = int(round(SR * 0.005))     # 5 ms click-free mute/unmute ramp
     prefill_b = 4                       # 80 ms deterministic playback cushion
-    delay_b = max(hop_b + fut_b + 20, int(round(a.delay / 0.02)))
+    min_headroom = 90 if a.model == 'uvr' else 20
+    delay_b = max(hop_b + fut_b + min_headroom, int(round(a.delay / 0.02)))
 
     def plog(msg):
         print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
@@ -1097,7 +1116,7 @@ def main():
     ap.add_argument("--uvr-model", default="UVR_MDXNET_9482.onnx", help="UVR ONNX filename or path (from sherpa-onnx releases)")
     a = ap.parse_args()
     if a.delay is None:
-        a.delay = (7.0 if a.model == "tiger" else 2.2) if a.pipe else 12.0
+        a.delay = ({"spleeter": 2.2, "uvr": 5.2, "tiger": 7.0}[a.model]) if a.pipe else 12.0
     if a.chunk is None:
         a.chunk = 6.0 if a.live else 20.0
     if a.idle is None:
