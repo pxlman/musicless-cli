@@ -1086,6 +1086,229 @@ def pipe_mode(a):
         if a.pidfile and os.path.exists(a.pidfile):
             os.remove(a.pidfile)
 
+
+def _probe_duration(path):
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        val = float(res.stdout.strip())
+        return val if val > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _write_progress(path, payload):
+    if not path:
+        return
+    import json
+    from pathlib import Path
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload))
+    os.replace(tmp, p)
+
+
+def extract_audio_mode(a):
+    """Stream-separate a full video/audio file into progressive seekable HLS + final .m4a."""
+    import json, shutil
+    from pathlib import Path
+
+    if not a.extract_out:
+        raise SystemExit("--extract-audio requires --extract-out <path.m4a>")
+
+    in_path = a.extract_audio
+    out_path = Path(a.extract_out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    hls_dir = Path(a.hls_dir) if a.hls_dir else out_path.parent / (out_path.stem + ".hls")
+    hls_dir.mkdir(parents=True, exist_ok=True)
+
+    stream_m3u8 = hls_dir / "stream.m3u8"
+    done_m3u8 = hls_dir / "done.m3u8"
+    seg_pattern = str(hls_dir / "seg_%05d.ts")
+
+    total_s = _probe_duration(in_path)
+    _write_progress(a.progress_file, {
+        "type": "loading", "pct": 0, "done_s": 0.0, "total_s": total_s,
+        "model": a.model, "partial_m3u8": "", "audio_path": "",
+    })
+
+    sp = make_separator(a.model_dir, a.threads, a.model, a.uvr_model)
+
+    hop_s, past_s, fut_s, fade_s = 10.0, 1.0, 1.0, 0.05
+    hop_n = int(round(SR * hop_s))
+    past_n = int(round(SR * past_s))
+    fut_n = int(round(SR * fut_s))
+    fade_n = int(round(SR * fade_s))
+    b_per_sample = 2 * 4
+    hann_in = (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))[:, None]
+
+    stopping = False
+    def on_stop(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+
+    a_map = f"0:a:{a.audio_stream}"
+    dec_cmd = [
+        "ffmpeg", "-v", "error", "-nostdin",
+        "-i", in_path, "-map", a_map, "-vn",
+        "-f", "f32le", "-ac", "2", "-ar", str(SR), "-",
+    ]
+    enc_cmd = [
+        "ffmpeg", "-v", "error", "-nostdin", "-y",
+        "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-",
+        "-c:a", "aac", "-b:a", "192k",
+        "-f", "hls", "-hls_time", "10", "-hls_list_size", "0",
+        "-hls_playlist_type", "event", "-hls_flags", "temp_file",
+        "-hls_segment_filename", seg_pattern,
+        str(stream_m3u8),
+    ]
+
+    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
+
+    def read_samples(n_samples):
+        need = n_samples * b_per_sample
+        buf = bytearray()
+        while len(buf) < need:
+            chunk = dec.stdout.read(need - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        usable = (len(buf) // b_per_sample) * b_per_sample
+        if usable == 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        return np.frombuffer(buf[:usable], dtype=np.float32).reshape(-1, 2).copy()
+
+    def publish_partial_m3u8():
+        if not stream_m3u8.is_file():
+            return ""
+        text = stream_m3u8.read_text()
+        if "#EXTINF:" not in text:
+            return ""
+        if "#EXT-X-ENDLIST" not in text:
+            if not text.endswith("\n"):
+                text += "\n"
+            text += "#EXT-X-ENDLIST\n"
+        tmp = done_m3u8.with_suffix(".m3u8.tmp")
+        tmp.write_text(text)
+        os.replace(tmp, done_m3u8)
+        return str(done_m3u8)
+
+    done_samples = 0
+    try:
+        past = np.zeros((past_n, 2), dtype=np.float32)
+        pending = read_samples(hop_n + fut_n)
+        prev_over = None
+
+        while len(pending) > 0 and not stopping:
+            cur_hop = min(hop_n, len(pending))
+            ctx_body = pending[:cur_hop + fut_n]
+            need_pad = (cur_hop + fut_n) - len(ctx_body)
+            if need_pad > 0:
+                ctx = np.concatenate([past, ctx_body, np.zeros((need_pad, 2), dtype=np.float32)], axis=0)
+            else:
+                ctx = np.concatenate([past, ctx_body], axis=0)
+
+            if float(np.max(np.abs(ctx))) < 1e-4:
+                seg = np.zeros((cur_hop + fade_n, 2), dtype=np.float32)
+            else:
+                out = sp.process(sample_rate=SR, samples=np.ascontiguousarray(ctx.T))
+                voc = np.transpose(out.stems[0].data)
+                seg_end = past_n + cur_hop + fade_n
+                if len(voc) < seg_end:
+                    voc = np.pad(voc, ((0, seg_end - len(voc)), (0, 0)))
+                seg = np.ascontiguousarray(voc[past_n:seg_end], dtype=np.float32)
+
+            if prev_over is not None:
+                fl = min(fade_n, len(seg))
+                seg[:fl] = prev_over[:fl] * (1.0 - hann_in[:fl]) + seg[:fl] * hann_in[:fl]
+            prev_over = seg[cur_hop:cur_hop + fade_n].copy()
+
+            enc.stdin.write(np.ascontiguousarray(seg[:cur_hop], dtype=np.float32).tobytes())
+            enc.stdin.flush()
+
+            done_samples += cur_hop
+            done_s = done_samples / SR
+            pct = int(min(99, round((done_s / total_s) * 100))) if total_s > 0 else 0
+            partial = publish_partial_m3u8()
+            payload = {
+                "type": "progress", "pct": pct, "done_s": round(done_s, 2),
+                "total_s": round(total_s, 2), "model": a.model,
+                "partial_m3u8": partial, "audio_path": "",
+            }
+            _write_progress(a.progress_file, payload)
+            if a.json_progress:
+                print(json.dumps(payload), flush=True)
+
+            if cur_hop >= past_n:
+                past = pending[cur_hop - past_n:cur_hop].copy()
+            else:
+                past = np.concatenate([past[cur_hop:], pending[:cur_hop]], axis=0)
+            pending = pending[cur_hop:]
+            need_more = (hop_n + fut_n) - len(pending)
+            if need_more > 0:
+                more = read_samples(need_more)
+                if len(more) > 0:
+                    pending = np.concatenate([pending, more], axis=0)
+
+        try:
+            enc.stdin.close()
+        except Exception:
+            pass
+        dec.wait()
+        enc.wait()
+
+        if stopping:
+            _write_progress(a.progress_file, {"type": "cancelled", "pct": 0, "model": a.model})
+            return
+
+        if enc.returncode != 0 or not stream_m3u8.is_file():
+            raise RuntimeError(f"HLS encoding failed (dec={dec.returncode}, enc={enc.returncode})")
+
+        tmp_out = out_path.with_suffix(".part.m4a")
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-nostdin", "-y",
+                "-i", str(stream_m3u8),
+                "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                str(tmp_out),
+            ],
+            check=True,
+        )
+        os.replace(tmp_out, out_path)
+        shutil.rmtree(hls_dir, ignore_errors=True)
+
+        done_s = done_samples / SR
+        final_payload = {
+            "type": "done", "pct": 100, "done_s": round(done_s, 2),
+            "total_s": round(total_s or done_s, 2), "model": a.model,
+            "partial_m3u8": "", "audio_path": str(out_path),
+        }
+        _write_progress(a.progress_file, final_payload)
+        if a.json_progress:
+            print(json.dumps(final_payload), flush=True)
+    except Exception as e:
+        _write_progress(a.progress_file, {"type": "error", "error": str(e), "model": a.model})
+        raise
+    finally:
+        for proc in (dec, enc):
+            if proc and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("input", nargs="?")
@@ -1114,6 +1337,12 @@ def main():
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--model", choices=["spleeter", "uvr", "tiger"], default="spleeter", help="separation model (tiger keeps dialogue+sfx)")
     ap.add_argument("--uvr-model", default="UVR_MDXNET_9482.onnx", help="UVR ONNX filename or path (from sherpa-onnx releases)")
+    ap.add_argument("--extract-audio", metavar="FILE", help="stream-separate full media file into progressive HLS + .m4a")
+    ap.add_argument("--extract-out", metavar="PATH", help="output .m4a path for --extract-audio")
+    ap.add_argument("--hls-dir", metavar="DIR", help="temporary HLS directory for --extract-audio")
+    ap.add_argument("--progress-file", metavar="PATH", help="atomic JSON progress file for --extract-audio")
+    ap.add_argument("--audio-stream", type=int, default=0, help="0-based audio stream index for --extract-audio")
+    ap.add_argument("--json-progress", action="store_true", help="emit JSON progress lines to stdout")
     a = ap.parse_args()
     if a.delay is None:
         a.delay = ({"spleeter": 2.2, "uvr": 5.2, "tiger": 7.0}[a.model]) if a.pipe else 12.0
@@ -1121,6 +1350,8 @@ def main():
         a.chunk = 6.0 if a.live else 20.0
     if a.idle is None:
         a.idle = 300.0 if a.live else 1800.0
+    if a.extract_audio:
+        return extract_audio_mode(a)
     if a.pipe:
         pipe_mode(a)
         return

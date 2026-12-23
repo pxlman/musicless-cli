@@ -15,6 +15,8 @@
     {
       packages = forAll (pkgs: rec {
         musicless-cli = pkgs.callPackage ./package.nix { };
+        mpv-musicless = pkgs.callPackage ./mpv-script.nix { inherit musicless-cli; };
+        mpvScript = mpv-musicless;
         default = musicless-cli;
       });
 
@@ -29,8 +31,13 @@
         default = import ./shell.nix { inherit pkgs; };
       });
 
-      overlays.default = final: _prev: {
+      overlays.default = final: prev: {
         musicless-cli = final.callPackage ./package.nix { };
+        mpvScripts = prev.mpvScripts // {
+          musicless = final.callPackage ./mpv-script.nix {
+            inherit (final) musicless-cli;
+          };
+        };
       };
     };
 }
