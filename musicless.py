@@ -47,7 +47,7 @@ def ensure_models(model_dir):
     return [os.path.join(model_dir, f) for f in FILES]
 
 
-def make_separator(model_dir, threads):
+def _make_spleeter_separator(model_dir, threads):
     vocals_m, accomp_m = ensure_models(model_dir)
     config = sherpa_onnx.OfflineSourceSeparationConfig(
         model=sherpa_onnx.OfflineSourceSeparationModelConfig(
@@ -89,7 +89,7 @@ def decode(src, wav, start=None, dur=None, net=()):
 
 # ---------- whole-file mode ----------
 def convert(a):
-    sp = make_separator(a.model_dir, a.threads)
+    sp = make_separator(a.model_dir, a.threads, a.model, a.uvr_model)
     with tempfile.TemporaryDirectory() as tmp:
         wav_in, wav_out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "voices.wav")
         decode(a.input, wav_in)
@@ -625,11 +625,168 @@ def live(a):
                 os.remove(f)
 
 
+
+UVR_BASE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models"
+TIGER_URL = "https://huggingface.co/audiojs/tiger-dnr/resolve/main/tiger.int8.onnx"
+TIGER_SHA256 = "2189859ac7e89cf4d9d284c6f393e737aaa2b3233ed7ee424ad622012bce7bca"
+
+
+def _ensure_download(url, dest, sha256=None):
+    import hashlib, urllib.request
+    from pathlib import Path
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"Downloading {dest.name} -> {dest}", file=sys.stderr, flush=True)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "musicless-cli"})
+        h = hashlib.sha256()
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                if sha256:
+                    h.update(chunk)
+        if sha256 and h.hexdigest().lower() != sha256.lower():
+            raise ValueError(f"SHA-256 mismatch for {dest.name}: got {h.hexdigest()}")
+        os.replace(tmp, dest)
+        return dest
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+class TigerSeparator:
+    """TIGER-DnR (audiojs/tiger-dnr) INT8 ONNX separator: always keeps dialogue + sfx."""
+    N_FFT = 2048
+    HOP = 512
+    PAD = 1024
+    SEG_LEN = 529200    # 12.0s @ 44.1 kHz -> 1034 STFT frames
+    STEP_LEN = 176400   # 4.0s hop for chunks > 12s
+    N_FRAMES = 1034
+
+    def __init__(self, model_path, threads):
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, int(threads))
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        self.in_name = self.sess.get_inputs()[0].name
+        self.out_name = self.sess.get_outputs()[0].name
+        self.win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(self.N_FFT, dtype=np.float64) / self.N_FFT)).astype(np.float32)
+        self.out_len = self.N_FFT + (self.N_FRAMES - 1) * self.HOP
+        w2 = self.win * self.win
+        win_sq = np.zeros(self.out_len, dtype=np.float32)
+        for i in range(self.N_FRAMES):
+            s = i * self.HOP
+            win_sq[s:s + self.N_FFT] += w2
+        self.win_sq_trim = np.maximum(win_sq[self.PAD:self.PAD + self.SEG_LEN], 1e-8)
+
+    def _stft(self, x):
+        xp = np.pad(x.astype(np.float32, copy=False), (self.PAD, self.PAD), mode="reflect")
+        strides = (xp.strides[0] * self.HOP, xp.strides[0])
+        frames = np.lib.stride_tricks.as_strided(xp, shape=(self.N_FRAMES, self.N_FFT), strides=strides)
+        spec = np.fft.rfft(frames * self.win, n=self.N_FFT, axis=1).T
+        out = np.empty((1, 2, self.N_FFT // 2 + 1, self.N_FRAMES), dtype=np.float32)
+        out[0, 0] = spec.real
+        out[0, 1] = spec.imag
+        return out
+
+    def _istft(self, re, im):
+        spec = (re.astype(np.float32) + 1j * im.astype(np.float32)).T
+        frames = np.fft.irfft(spec, n=self.N_FFT, axis=1).astype(np.float32) * self.win
+        y = np.zeros(self.out_len, dtype=np.float32)
+        for i in range(self.N_FRAMES):
+            s = i * self.HOP
+            y[s:s + self.N_FFT] += frames[i]
+        return y[self.PAD:self.PAD + self.SEG_LEN] / self.win_sq_trim
+
+    def _run_segment(self, seg):
+        mix_spec = self._stft(seg)
+        stems_spec = self.sess.run([self.out_name], {self.in_name: mix_spec})[0]
+        # Channels: [dialogue_re, dialogue_im, music_re, music_im, effects_re, effects_im]
+        keep_re = stems_spec[0, 0] + stems_spec[0, 4]
+        keep_im = stems_spec[0, 1] + stems_spec[0, 5]
+        return self._istft(keep_re, keep_im)
+
+    def _process_mono(self, mono):
+        n = len(mono)
+        if n <= self.SEG_LEN:
+            seg = np.zeros(self.SEG_LEN, dtype=np.float32)
+            seg[:n] = mono
+            return self._run_segment(seg)[:n]
+        out = np.zeros(n, dtype=np.float32)
+        weight = np.zeros(n, dtype=np.float32)
+        pos = 0
+        while pos < n:
+            end = min(pos + self.SEG_LEN, n)
+            seg = np.zeros(self.SEG_LEN, dtype=np.float32)
+            seg[:end - pos] = mono[pos:end]
+            y = self._run_segment(seg)
+            out[pos:end] += y[:end - pos]
+            weight[pos:end] += 1.0
+            if end == n:
+                break
+            pos += self.STEP_LEN
+        return out / np.maximum(weight, 1.0)
+
+    def process(self, sample_rate, samples):
+        from types import SimpleNamespace
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = np.stack([arr, arr], axis=0)
+        if arr.shape[0] == 2 and np.allclose(arr[0], arr[1], atol=1e-6):
+            ch = self._process_mono(arr[0])
+            keep = np.stack([ch, ch], axis=0)
+        else:
+            keep = np.stack([self._process_mono(arr[c]) for c in range(arr.shape[0])], axis=0)
+        music = arr - keep
+        return SimpleNamespace(
+            stems=[SimpleNamespace(data=keep), SimpleNamespace(data=music)],
+            sample_rate=sample_rate,
+        )
+
+
+def make_separator(model_dir, threads, model="spleeter", uvr_model="UVR_MDXNET_9482.onnx"):
+    from pathlib import Path
+    mdir = Path(model_dir)
+    if model == "spleeter":
+        return _make_spleeter_separator(model_dir, threads)
+    if model == "uvr":
+        mpath = Path(uvr_model) if os.path.isabs(uvr_model) else (mdir / uvr_model)
+        if not mpath.is_file():
+            _ensure_download(f"{UVR_BASE_URL}/{mpath.name}", mpath)
+        cfg = sherpa_onnx.OfflineSourceSeparationConfig(
+            model=sherpa_onnx.OfflineSourceSeparationModelConfig(
+                uvr=sherpa_onnx.OfflineSourceSeparationUvrModelConfig(model=str(mpath)),
+                num_threads=threads,
+                debug=False,
+                provider="cpu",
+            )
+        )
+        if not cfg.validate():
+            raise ValueError(f"Invalid sherpa-onnx UVR config for {mpath}")
+        return sherpa_onnx.OfflineSourceSeparation(cfg)
+    if model == "tiger":
+        mpath = mdir / "tiger.int8.onnx"
+        _ensure_download(TIGER_URL, mpath, sha256=TIGER_SHA256)
+        return TigerSeparator(mpath, threads)
+    raise ValueError(f"Unknown model: {model}")
+
 def pipe_mode(a):
     """Real-time PCM filter: raw stereo float32le @ 44100 Hz with fixed delay and managed audio I/O."""
     block = int(round(SR * 0.02))       # 20 ms = 882 exact frames
     bbytes = block * 2 * 4              # stereo float32le
-    hop_b, past_b, fut_b = 40, 20, 15   # 0.80s hop, 0.40s past, 0.30s future (1.50s total)
+    if a.model == 'tiger':
+        hop_b, past_b, fut_b = 200, 100, 100  # 4.00s hop, 2.00s past, 2.00s future (8.0s inside 12s graph)
+    else:
+        hop_b, past_b, fut_b = 40, 20, 15     # 0.80s hop, 0.40s past, 0.30s future (1.50s total)
     fade_n = int(round(SR * 0.04))      # 40 ms raised-cosine crossfade (1764 frames)
     ramp_n = int(round(SR * 0.005))     # 5 ms click-free mute/unmute ramp
     prefill_b = 4                       # 80 ms deterministic playback cushion
@@ -638,7 +795,7 @@ def pipe_mode(a):
     def plog(msg):
         print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
-    sp = make_separator(a.model_dir, a.threads)
+    sp = make_separator(a.model_dir, a.threads, a.model, a.uvr_model)
     if a.pidfile:
         write_atomic(a.pidfile, str(os.getpid()))
 
@@ -763,7 +920,7 @@ def pipe_mode(a):
                         voc = np.pad(voc, ((0, need - len(voc)), (0, 0)))
                     seg = np.ascontiguousarray(voc[past_b * block:need], dtype=np.float32)
                     dt = time.monotonic() - t_inf
-                    if not logged_first or dt > 0.70:
+                    if not logged_first or dt > hop_b * 0.02 * 0.85:
                         logged_first = True
                         plog(f"separated {hop_b * 0.02:.2f}s chunk in {dt:.2f}s")
                 except Exception:
@@ -781,7 +938,7 @@ def pipe_mode(a):
 
     threading.Thread(target=worker, daemon=True).start()
     cap, play, stdin, stdout = open_io()
-    plog(f"Pipe ready (backend={a.backend}, delay={delay_b * 0.02:.2f}s, headroom={(delay_b - hop_b - fut_b) * 0.02:.2f}s)")
+    plog(f"Pipe ready (model={a.model}, backend={a.backend}, delay={delay_b * 0.02:.2f}s, headroom={(delay_b - hop_b - fut_b) * 0.02:.2f}s)")
 
     was_silent, was_paused, saw_audio = True, False, False
     misses, last_miss_log = 0, 0.0
@@ -936,9 +1093,11 @@ def main():
     ap.add_argument("--idle", type=float, default=None, help="exit after this many idle seconds (default 1800, live 300)")
     ap.add_argument("--model-dir", default=os.path.expanduser("~/.cache/musicless"))
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--model", choices=["spleeter", "uvr", "tiger"], default="spleeter", help="separation model (tiger keeps dialogue+sfx)")
+    ap.add_argument("--uvr-model", default="UVR_MDXNET_9482.onnx", help="UVR ONNX filename or path (from sherpa-onnx releases)")
     a = ap.parse_args()
     if a.delay is None:
-        a.delay = 2.2 if a.pipe else 12.0
+        a.delay = (7.0 if a.model == "tiger" else 2.2) if a.pipe else 12.0
     if a.chunk is None:
         a.chunk = 6.0 if a.live else 20.0
     if a.idle is None:

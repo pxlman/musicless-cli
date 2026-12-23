@@ -11,6 +11,7 @@ let
     ps.sherpa-onnx
     ps.soundfile
     ps.numpy
+    ps.onnxruntime
   ]);
 in
 stdenvNoCC.mkDerivation {
