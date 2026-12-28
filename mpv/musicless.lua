@@ -1,5 +1,5 @@
 -- musicless.lua — MPV module for live & background music removal (spleeter, uvr, tiger)
--- Integrates with uosc (checkbox, progress badge, save button, menus) and falls back to mp.input / OSD.
+-- plus VapourSynth ONNX person-blurring (women / men / everyone / indecent scenes).
 
 local mp = require("mp")
 local msg = require("mp.msg")
@@ -18,9 +18,15 @@ end
 
 local opts = {
     musicless_bin = "@musicless_bin@",
+    musicless_python_bin = "@musicless_python_bin@",
+    extract_audio_py = "@extract_audio_py@",
     ffmpeg_bin = "@ffmpeg_bin@",
+    ffprobe_bin = "@ffprobe_bin@",
     pw_cli_bin = "@pw_cli_bin@",
     pactl_bin = "@pactl_bin@",
+    modesty_python_bin = "@modesty_python_bin@",
+    modesty_engine_py = "@modesty_engine_py@",
+    modesty_vpy = "@modesty_vpy@",
     model = "spleeter",
     uvr_model = "UVR_MDXNET_9482.onnx",
     live_threads = 4,
@@ -28,13 +34,22 @@ local opts = {
     sync_offset_pipewire = 0.18,
     sync_offset_pulse = 0.22,
     cache_dir = "",
+    blur_default_target = "women",
+    blur_default_style = "outline",
+    blur_export_stride = 2,
 }
 options.read_options(opts, "musicless")
 
 opts.musicless_bin = resolve_bin(opts.musicless_bin, "musicless")
+opts.musicless_python_bin = resolve_bin(opts.musicless_python_bin, "python3")
+opts.extract_audio_py = resolve_bin(opts.extract_audio_py, "")
 opts.ffmpeg_bin = resolve_bin(opts.ffmpeg_bin, "ffmpeg")
+opts.ffprobe_bin = resolve_bin(opts.ffprobe_bin, "ffprobe")
 opts.pw_cli_bin = resolve_bin(opts.pw_cli_bin, "pw-cli")
 opts.pactl_bin = resolve_bin(opts.pactl_bin, "pactl")
+opts.modesty_python_bin = resolve_bin(opts.modesty_python_bin, "python3")
+opts.modesty_engine_py = resolve_bin(opts.modesty_engine_py, "")
+opts.modesty_vpy = resolve_bin(opts.modesty_vpy, "")
 
 local MODELS = {
     { id = "spleeter", label = "Spleeter",    badge = "SP", hint = "Fast (2.2s live, clearest speech)" },
@@ -42,17 +57,36 @@ local MODELS = {
     { id = "tiger",    label = "TIGER-DnR",   badge = "TG", hint = "Dialogue + SFX (full-video only)" },
 }
 
-local function model_info(id)
-    for _, m in ipairs(MODELS) do
-        if m.id == id then return m end
+local BLUR_TARGETS = {
+    { id = "off",      label = "Off",      badge = nil,   hint = "Disable video cover (0% CPU)" },
+    { id = "women",    label = "Women",    badge = "W",   hint = "Cover women + uncertain faces (fail-closed)" },
+    { id = "men",      label = "Men",      badge = "M",   hint = "Cover men + uncertain faces (fail-closed)" },
+    { id = "everyone", label = "Everyone", badge = "ALL", hint = "Cover all people (fastest)" },
+}
+
+local BLUR_STYLES = {
+    { id = "outline", label = "Body outline", hint = "YOLO11n-seg silhouette pixelation" },
+    { id = "box",     label = "Body box",     hint = "Expanded person bounding box" },
+    { id = "face",    label = "Face only",    hint = "Face + fail-closed head region" },
+    { id = "frame",   label = "Whole frame",  hint = "Pixelate entire frame when matched" },
+}
+
+local function find_by_id(list, id)
+    for _, item in ipairs(list) do
+        if item.id == id then return item end
     end
-    return MODELS[1]
+    return list[1]
 end
+
+local function model_info(id) return find_by_id(MODELS, id) end
+local function blur_target_info(id) return find_by_id(BLUR_TARGETS, id) end
+local function blur_style_info(id) return find_by_id(BLUR_STYLES, id) end
 
 local MPV_PID = utils.getpid()
 local HOME = os.getenv("HOME") or "/tmp"
 local XDG_CACHE = os.getenv("XDG_CACHE_HOME") or (HOME .. "/.cache")
 local CACHE_DIR = (opts.cache_dir ~= "" and opts.cache_dir) or (XDG_CACHE .. "/musicless/mpv")
+local MODESTY_DIR = os.getenv("MUSICLESS_MODESTY_DIR") or (XDG_CACHE .. "/musicless/modesty")
 local RUNTIME_DIR = "/tmp/musicless-mpv-" .. tostring(MPV_PID)
 
 local state = {
@@ -98,7 +132,22 @@ local state = {
 
     ready_audio_path = nil,
     ready_model = nil,
+
+    blur_target = "off",
+    blur_last_target = opts.blur_default_target,
+    blur_style = opts.blur_default_style,
+    blur_indecent = false,
+    blur_loading = false,
+    blur_vf_attached = false,
+    blur_dl_cmd = nil,
+    blur_state_file = RUNTIME_DIR .. "/modesty.json",
+    orig_hwdec = nil,
+
     saving = false,
+    save_pct = 0,
+    save_progress_file = RUNTIME_DIR .. "/save_progress.json",
+    save_timer = nil,
+    save_cmd = nil,
 }
 
 -- ---------- Helpers ----------
@@ -113,8 +162,11 @@ local function run_sync(args)
     })
 end
 
+local _created_dirs = {}
 local function mkdir_p(dir)
+    if _created_dirs[dir] then return end
     run_sync({ "mkdir", "-p", dir })
+    _created_dirs[dir] = true
 end
 
 local function file_exists(path)
@@ -136,6 +188,13 @@ local function write_file(path, text)
     if not f then return false end
     f:write(text or "")
     f:close()
+    return true
+end
+
+local function write_atomic(path, text)
+    local tmp = path .. ".tmp"
+    if not write_file(tmp, text) then return false end
+    os.rename(tmp, path)
     return true
 end
 
@@ -193,6 +252,15 @@ local function script_cmd(action)
     return "script-message-to " .. SCRIPT_NAME .. " " .. action
 end
 
+local function blur_is_enabled()
+    return (state.blur_target ~= "off") or state.blur_indecent
+end
+
+local function blur_supported()
+    return opts.modesty_vpy ~= "" and file_exists(opts.modesty_vpy)
+        and opts.modesty_engine_py ~= "" and file_exists(opts.modesty_engine_py)
+end
+
 -- ---------- uosc UI ----------
 
 local function uosc_set_button(name, props)
@@ -234,7 +302,7 @@ local function update_ui()
         command = script_cmd("toggle-live"),
     })
 
-    -- 2. Background Full-Video Process Button
+    -- 2. Background Full-Video Audio Process Button
     local proc_icon = "auto_fix_high"
     local proc_active = false
     local proc_badge = nil
@@ -259,7 +327,7 @@ local function update_ui()
         proc_icon = "check_circle"
         proc_active = true
         proc_badge = "100%"
-        proc_tip = string.format("Full video ready [%s] — Click to toggle", mi.label)
+        proc_tip = string.format("Full video audio ready [%s] — Click to toggle", mi.label)
     end
 
     uosc_set_button("musicless-process", {
@@ -271,17 +339,64 @@ local function update_ui()
         command = script_cmd("toggle-process"),
     })
 
-    -- 3. Save Button (shown only when full video separation is complete)
-    local can_save = state.media_is_local and (state.ready_audio_path ~= nil) and file_exists(state.ready_audio_path)
+    -- 3. Cover People (Video Blur) Button
+    local blur_on = blur_is_enabled()
+    local bt = blur_target_info(state.blur_target)
+    local bs = blur_style_info(state.blur_style)
+    local blur_icon = "visibility"
+    local blur_badge = nil
+    local blur_tip = "Cover People (Off) — Click to configure"
+
+    if state.blur_loading then
+        blur_icon = "hourglass_top"
+        blur_badge = "..."
+        blur_tip = "Downloading / loading person-cover ONNX models..."
+    elseif blur_on then
+        blur_icon = "visibility_off"
+        blur_badge = bt.badge or (state.blur_indecent and "NSFW" or nil)
+        blur_tip = string.format(
+            "Cover People: %s (%s)%s",
+            bt.label,
+            bs.label,
+            state.blur_indecent and " + Indecent scenes" or ""
+        )
+    end
+
+    uosc_set_button("musicless-blur", {
+        icon = blur_icon,
+        active = blur_on or state.blur_loading,
+        badge = blur_badge,
+        tooltip = blur_tip,
+        hide = not blur_supported(),
+        command = script_cmd("open-blur-menu"),
+    })
+
+    -- 4. Save Button
+    local has_audio = (state.ready_audio_path ~= nil) and file_exists(state.ready_audio_path)
+    local can_save = state.media_is_local and (has_audio or blur_on)
+    local save_tip = "Save Video"
+    if state.saving then
+        save_tip = state.save_pct > 0
+            and string.format("Exporting video (%d%%)...", state.save_pct)
+            or "Saving video..."
+    elseif has_audio and blur_on then
+        save_tip = "Save Video (Musicless audio + Blurred video)"
+    elseif has_audio then
+        save_tip = "Save Musicless Video (lossless remux)"
+    elseif blur_on then
+        save_tip = "Save Blurred Video"
+    end
+
     uosc_set_button("musicless-save", {
         icon = state.saving and "hourglass_top" or "save",
         active = state.saving,
-        tooltip = state.saving and "Saving musicless video..." or "Save Musicless Video",
+        badge = (state.saving and state.save_pct > 0) and (tostring(state.save_pct) .. "%") or nil,
+        tooltip = save_tip,
         hide = not can_save,
         command = script_cmd("open-save-menu"),
     })
 
-    -- 4. Model Picker & Menu Button
+    -- 5. Model Picker & Actions Menu Button
     uosc_set_button("musicless-model", {
         icon = "tune",
         badge = mi.badge,
@@ -290,6 +405,184 @@ local function update_ui()
     })
 end
 
+-- ---------- VapourSynth Person-Covering Control ----------
+
+local function blur_models_cached(target, style, indecent)
+ if target ~= "off" then
+     if not file_exists(MODESTY_DIR .. "/yolo11n-seg.onnx") then return false end
+     if (style == "face" or target == "women" or target == "men")
+         and not file_exists(MODESTY_DIR .. "/face_detection_yunet_2023mar.onnx") then
+         return false
+     end
+     if (target == "women" or target == "men")
+         and not file_exists(MODESTY_DIR .. "/genderage.onnx") then
+         return false
+     end
+ end
+ if indecent and not file_exists(MODESTY_DIR .. "/nsfwjs.onnx") then
+     return false
+ end
+ return true
+end
+
+local function write_blur_state()
+ mkdir_p(RUNTIME_DIR)
+ write_atomic(state.blur_state_file, utils.format_json({
+     target = state.blur_target,
+     style = state.blur_style,
+     indecent = state.blur_indecent,
+ }))
+end
+
+local function detach_blur_vf()
+ if state.blur_vf_attached then
+     pcall(mp.commandv, "vf", "remove", "@musicless_blur")
+     state.blur_vf_attached = false
+ end
+ if state.orig_hwdec ~= nil then
+     mp.set_property("hwdec", state.orig_hwdec)
+     state.orig_hwdec = nil
+ end
+end
+
+local function attach_blur_vf()
+ if state.blur_vf_attached then return true end
+ if not blur_supported() then
+     osd("VapourSynth modesty filter files not found", 4)
+     return false
+ end
+ if state.orig_hwdec == nil then
+     state.orig_hwdec = mp.get_property("hwdec") or "auto-safe"
+ end
+ mp.set_property("hwdec", "auto-copy")
+ local vf_spec = string.format(
+     "@musicless_blur:vapoursynth=file=%s:buffered-frames=1:concurrent-frames=1",
+     opts.modesty_vpy
+ )
+ local ok = pcall(mp.commandv, "vf", "add", vf_spec)
+ if not ok then
+     osd("Failed to attach VapourSynth filter (ensure mpv has vapoursynthSupport)", 5)
+     if state.orig_hwdec ~= nil then
+         mp.set_property("hwdec", state.orig_hwdec)
+         state.orig_hwdec = nil
+     end
+     return false
+ end
+ state.blur_vf_attached = true
+ return true
+end
+
+local function activate_blur_now()
+ if not blur_is_enabled() then return end
+ write_blur_state()
+ if attach_blur_vf() then
+     osd(string.format(
+         "Cover People: %s (%s)%s",
+         blur_target_info(state.blur_target).label,
+         blur_style_info(state.blur_style).label,
+         state.blur_indecent and " + Indecent" or ""
+     ), 2.5)
+ else
+     state.blur_target = "off"
+     state.blur_indecent = false
+ end
+ update_ui()
+end
+
+local function apply_blur_settings(target, style, indecent)
+ if state.uosc_available then
+     mp.commandv("script-message-to", "uosc", "close-menu")
+ end
+
+ if target ~= "off" then
+     state.blur_last_target = target
+ end
+ state.blur_target = target
+ state.blur_style = style
+ state.blur_indecent = indecent
+
+ if state.blur_dl_cmd then
+     pcall(mp.abort_async_command, state.blur_dl_cmd)
+     state.blur_dl_cmd = nil
+ end
+
+ if not blur_is_enabled() then
+     state.blur_loading = false
+     write_blur_state()
+     osd("Cover People: OFF", 2)
+     update_ui()
+     mp.add_timeout(0.06, function()
+         if not blur_is_enabled() then
+             detach_blur_vf()
+         end
+     end)
+     return
+ end
+
+ if not blur_supported() then
+     state.blur_target = "off"
+     state.blur_indecent = false
+     osd("Cover People filter not installed in mpv script package", 4)
+     update_ui()
+     return
+ end
+
+ if blur_models_cached(target, style, indecent) then
+     state.blur_loading = false
+     if state.blur_vf_attached then
+         write_blur_state()
+         osd(string.format(
+             "Cover People: %s (%s)%s",
+             blur_target_info(state.blur_target).label,
+             blur_style_info(state.blur_style).label,
+             state.blur_indecent and " + Indecent" or ""
+         ), 2.5)
+         update_ui()
+     else
+         update_ui()
+         mp.add_timeout(0.06, activate_blur_now)
+     end
+     return
+ end
+
+ state.blur_loading = true
+ update_ui()
+ local dl_args = {
+     opts.modesty_python_bin,
+     opts.modesty_engine_py,
+     "--download",
+     "--target", target,
+     "--style", style,
+ }
+ if indecent then
+     table.insert(dl_args, "--indecent")
+ end
+
+ state.blur_dl_cmd = mp.command_native_async({
+     name = "subprocess",
+     args = dl_args,
+     capture_stderr = true,
+     playback_only = false,
+ }, function(success, res, err)
+     state.blur_dl_cmd = nil
+     state.blur_loading = false
+     if not blur_is_enabled() then
+         update_ui()
+         return
+     end
+     if not (success and res and res.status == 0) then
+         local detail = (res and res.stderr and res.stderr:match("([^\n]+)%s*$")) or tostring(err or "download failed")
+         msg.error("modesty model download failed: " .. tostring(res and res.stderr or err))
+         osd("Cover People model error: " .. detail, 5)
+         state.blur_target = "off"
+         state.blur_indecent = false
+         detach_blur_vf()
+         update_ui()
+         return
+     end
+     activate_blur_now()
+ end)
+end
 -- ---------- Audio track switching ----------
 
 local function current_audio_tracks()
@@ -492,7 +785,6 @@ end
 local function apply_best_source_for_position()
     if not state.live_checked then return end
 
-    -- 1. Full 100% processed audio ready -> 0ms delay, shut down live pipe
     if state.ready_audio_path and state.ready_model == state.model and file_exists(state.ready_audio_path) then
         if state.live_routed or state.pipe_cmd then
             stop_live_pipe()
@@ -506,7 +798,6 @@ local function apply_best_source_for_position()
         return
     end
 
-    -- 2. Partial pre-processed HLS already covers this timestamp (6s safety margin)
     local pos = mp.get_property_number("time-pos") or 0
     if state.bg_running and state.bg_partial_m3u8 ~= "" and file_exists(state.bg_partial_m3u8) and pos < (state.bg_done_s - 6) then
         if state.live_routed then
@@ -521,7 +812,6 @@ local function apply_best_source_for_position()
         return
     end
 
-    -- 3. Unprocessed region -> live pipe
     if state.clean_aid then
         detach_clean_track(true)
     end
@@ -638,7 +928,7 @@ local function set_live_checked(enable)
     start_live_pipe()
 end
 
--- ---------- Background full-video processing ----------
+-- ---------- Background full-video audio processing ----------
 
 local function stop_bg_process(silent)
     if state.bg_timer then
@@ -743,17 +1033,35 @@ local function start_bg_process()
     state.bg_total_s = mp.get_property_number("duration") or 0
     state.bg_partial_m3u8 = ""
 
-    local args = {
-        opts.musicless_bin,
-        "--extract-audio", target_media,
-        "--extract-out", out_path,
-        "--model", target_model,
-        "--uvr-model", opts.uvr_model,
-        "--threads", tostring(opts.bg_threads),
-        "--audio-stream", tostring(audio_stream_idx),
-        "--hls-dir", state.bg_hls_dir,
-        "--progress-file", state.bg_progress_file,
-    }
+    local args
+    if opts.extract_audio_py ~= "" and file_exists(opts.extract_audio_py) then
+        args = {
+            opts.musicless_python_bin,
+            opts.extract_audio_py,
+            target_media,
+            "--out", out_path,
+            "--model", target_model,
+            "--uvr-model", opts.uvr_model,
+            "--threads", tostring(opts.bg_threads),
+            "--audio-stream", tostring(audio_stream_idx),
+            "--hls-dir", state.bg_hls_dir,
+            "--progress-file", state.bg_progress_file,
+            "--ffmpeg", opts.ffmpeg_bin,
+            "--ffprobe", opts.ffprobe_bin,
+        }
+    else
+        args = {
+            opts.musicless_bin,
+            "--extract-audio", target_media,
+            "--extract-out", out_path,
+            "--model", target_model,
+            "--uvr-model", opts.uvr_model,
+            "--threads", tostring(opts.bg_threads),
+            "--audio-stream", tostring(audio_stream_idx),
+            "--hls-dir", state.bg_hls_dir,
+            "--progress-file", state.bg_progress_file,
+        }
+    end
 
     osd(string.format("Processing full video [%s] in background...", model_info(target_model).label), 3)
     update_ui()
@@ -787,26 +1095,132 @@ local function start_bg_process()
             osd(string.format("Full video ready [%s] — Save button unlocked", model_info(target_model).label), 4)
         else
             local err_msg = (res and res.stderr and res.stderr:match("([^\n]+)%s*$")) or tostring(err or "failed")
-            msg.error("musicless --extract-audio error: " .. tostring(res and res.stderr or err))
+            msg.error("extract_audio error: " .. tostring(res and res.stderr or err))
             osd("Processing failed: " .. err_msg, 5)
         end
         update_ui()
     end)
 end
 
--- ---------- Saving / replacing video (only musicless audio) ----------
+-- ---------- Saving / replacing video ----------
 
-local function remux_video(dest_path, replace_original)
+local function finish_save(tmp_out, final_path, orig_path, replace_original, used_audio)
+    local info = utils.file_info(tmp_out)
+    if not (info and info.size and info.size > 0) then
+        os.remove(tmp_out)
+        osd("Save failed: empty output file", 5)
+        update_ui()
+        return
+    end
+
+    local ok, ren_err = os.rename(tmp_out, final_path)
+    if not ok then
+        local mv = run_sync({ "mv", "-f", tmp_out, final_path })
+        if mv.status ~= 0 then
+            os.remove(tmp_out)
+            osd("Save rename failed: " .. tostring(ren_err or mv.stderr), 5)
+            update_ui()
+            return
+        end
+    end
+
+    if replace_original then
+        local pos = mp.get_property_number("time-pos") or 0
+        if used_audio and state.ready_audio_path then
+            os.remove(state.ready_audio_path)
+            state.ready_audio_path = nil
+            state.ready_model = nil
+            state.live_checked = false
+            detach_clean_track(false)
+        end
+        osd("Original video replaced! Reloading...", 3)
+        mp.commandv("loadfile", orig_path, "replace", string.format("start=%.3f", pos))
+    else
+        osd("Saved video: " .. final_path, 4)
+    end
+    update_ui()
+end
+
+local function save_video(dest_path, replace_original)
     if state.saving then return end
-    if not state.media_is_local or not state.media_path or not state.ready_audio_path or not file_exists(state.ready_audio_path) then
-        osd("Full musicless audio is not ready yet", 3)
+    local has_audio = (state.ready_audio_path ~= nil) and file_exists(state.ready_audio_path)
+    local do_blur = blur_is_enabled() and blur_supported()
+    if not state.media_is_local or not state.media_path or (not has_audio and not do_blur) then
+        osd("Nothing ready to save yet", 3)
         return
     end
 
     local orig_path = state.media_path
-    local dir, stem, ext = split_path(replace_original and orig_path or dest_path)
+    local final_path = replace_original and orig_path or dest_path
+    local dir, stem, ext = split_path(final_path)
     local tmp_out = dir .. "." .. stem .. ".musicless.tmp." .. ext
     local ext_low = ext:lower()
+
+    state.saving = true
+    state.save_pct = 0
+    update_ui()
+
+    if do_blur then
+        mkdir_p(RUNTIME_DIR)
+        os.remove(state.save_progress_file)
+        local args = {
+            opts.modesty_python_bin,
+            opts.modesty_engine_py,
+            "--export",
+            "--input", orig_path,
+            "--output", tmp_out,
+            "--target", state.blur_target,
+            "--style", state.blur_style,
+            "--ffmpeg", opts.ffmpeg_bin,
+            "--ffprobe", opts.ffprobe_bin,
+            "--threads", tostring(opts.bg_threads),
+            "--stride", tostring(opts.blur_export_stride),
+            "--progress-file", state.save_progress_file,
+        }
+        if state.blur_indecent then
+            table.insert(args, "--indecent")
+        end
+        if has_audio then
+            table.insert(args, "--audio")
+            table.insert(args, state.ready_audio_path)
+        end
+
+        osd(has_audio and "Exporting musicless + blurred video..." or "Exporting blurred video...", 3)
+        state.save_timer = mp.add_periodic_timer(0.5, function()
+            local raw = read_file(state.save_progress_file)
+            if not raw or raw == "" then return end
+            local data = utils.parse_json(raw)
+            if data and data.pct then
+                state.save_pct = tonumber(data.pct) or state.save_pct
+                update_ui()
+            end
+        end)
+
+        state.save_cmd = mp.command_native_async({
+            name = "subprocess",
+            args = args,
+            capture_stderr = true,
+            playback_only = false,
+        }, function(success, res, err)
+            if state.save_timer then
+                state.save_timer:kill()
+                state.save_timer = nil
+            end
+            state.save_cmd = nil
+            state.saving = false
+            state.save_pct = 0
+            os.remove(state.save_progress_file)
+            if not (success and res and res.status == 0) then
+                os.remove(tmp_out)
+                local detail = (res and res.stderr and res.stderr:match("([^\n]+)%s*$")) or tostring(err or "export failed")
+                osd("Export failed: " .. detail, 5)
+                update_ui()
+                return
+            end
+            finish_save(tmp_out, final_path, orig_path, replace_original, has_audio)
+        end)
+        return
+    end
 
     local args = {
         opts.ffmpeg_bin, "-v", "error", "-nostdin", "-y",
@@ -820,7 +1234,6 @@ local function remux_video(dest_path, replace_original)
         "-c:s", "copy",
         "-disposition:a:0", "default",
     }
-
     if ext_low == "webm" then
         table.insert(args, "-c:a")
         table.insert(args, "libopus")
@@ -830,59 +1243,29 @@ local function remux_video(dest_path, replace_original)
         table.insert(args, "-c:a")
         table.insert(args, "copy")
     end
-
     if ext_low == "mp4" or ext_low == "m4v" or ext_low == "mov" then
         table.insert(args, "-movflags")
         table.insert(args, "+faststart")
     end
-
     table.insert(args, tmp_out)
 
-    state.saving = true
-    update_ui()
-    osd(replace_original and "Replacing original video..." or ("Saving to " .. dest_path .. "..."), 3)
-
-    mp.command_native_async({
+    osd(replace_original and "Replacing original video..." or ("Saving to " .. final_path .. "..."), 3)
+    state.save_cmd = mp.command_native_async({
         name = "subprocess",
         args = args,
         capture_stderr = true,
         playback_only = false,
     }, function(success, res, err)
+        state.save_cmd = nil
         state.saving = false
-        local info = utils.file_info(tmp_out)
-        if not (success and res and res.status == 0 and info and info.size and info.size > 0) then
+        if not (success and res and res.status == 0) then
             os.remove(tmp_out)
             local detail = (res and res.stderr and res.stderr:match("([^\n]+)%s*$")) or tostring(err or "ffmpeg error")
             osd("Save failed: " .. detail, 5)
             update_ui()
             return
         end
-
-        local final_path = replace_original and orig_path or dest_path
-        local ok, ren_err = os.rename(tmp_out, final_path)
-        if not ok then
-            local mv = run_sync({ "mv", "-f", tmp_out, final_path })
-            if mv.status ~= 0 then
-                os.remove(tmp_out)
-                osd("Save rename failed: " .. tostring(ren_err or mv.stderr), 5)
-                update_ui()
-                return
-            end
-        end
-
-        if replace_original then
-            local pos = mp.get_property_number("time-pos") or 0
-            os.remove(state.ready_audio_path)
-            state.ready_audio_path = nil
-            state.ready_model = nil
-            state.live_checked = false
-            detach_clean_track(false)
-            osd("Original video replaced! Reloading...", 3)
-            mp.commandv("loadfile", orig_path, "replace", string.format("start=%.3f", pos))
-        else
-            osd("Saved musicless video: " .. final_path, 4)
-        end
-        update_ui()
+        finish_save(tmp_out, final_path, orig_path, replace_original, true)
     end)
 end
 
@@ -892,22 +1275,22 @@ local function prompt_custom_save_path()
     local default_path = dir .. stem .. ".musicless." .. ext
     if has_input then
         mp_input.get({
-            prompt = "Save musicless video to: ",
+            prompt = "Save video to: ",
             default_text = default_path,
             cursor_position = #default_path + 1,
             submit = function(text)
                 mp_input.terminate()
                 if text and text ~= "" then
-                    remux_video(text, false)
+                    save_video(text, false)
                 end
             end,
         })
     else
-        remux_video(default_path, false)
+        save_video(default_path, false)
     end
 end
 
--- ---------- Menus (uosc + mp.input fallback) ----------
+-- ---------- Menus ----------
 
 local function open_menu_generic(id, title, items)
     if state.uosc_available then
@@ -936,13 +1319,43 @@ local function open_menu_generic(id, title, items)
     end
 end
 
+local function open_blur_menu()
+    local items = {}
+    for _, t in ipairs(BLUR_TARGETS) do
+        table.insert(items, {
+            title = "Cover: " .. t.label,
+            hint = t.hint,
+            active = (state.blur_target == t.id),
+            icon = (state.blur_target == t.id) and "radio_button_checked" or "radio_button_unchecked",
+            value = script_cmd("set-blur-target " .. t.id),
+        })
+    end
+    for _, s in ipairs(BLUR_STYLES) do
+        table.insert(items, {
+            title = "Style: " .. s.label,
+            hint = s.hint,
+            active = (state.blur_style == s.id),
+            icon = (state.blur_style == s.id) and "check_circle" or "circle",
+            value = script_cmd("set-blur-style " .. s.id),
+        })
+    end
+    table.insert(items, {
+        title = "Cover indecent scenes: " .. (state.blur_indecent and "ON" or "OFF"),
+        hint = "Full-frame NSFW scene filter",
+        active = state.blur_indecent,
+        icon = state.blur_indecent and "check_box" or "check_box_outline_blank",
+        value = script_cmd("toggle-blur-indecent"),
+    })
+    open_menu_generic("musicless-blur-menu", "Cover People (Video Blur)", items)
+end
+
 local function open_replace_confirm_menu()
     if not state.media_path then return end
     local _, stem, ext = split_path(state.media_path)
     open_menu_generic("musicless-confirm-replace", "Replace Original File?", {
         {
             title = "Confirm: Overwrite " .. stem .. "." .. ext,
-            hint = "Musicless audio only",
+            hint = blur_is_enabled() and "Re-encodes video with blur" or "Musicless audio only",
             icon = "warning",
             value = script_cmd("do-save-replace"),
         },
@@ -955,13 +1368,15 @@ local function open_replace_confirm_menu()
 end
 
 local function open_save_menu()
-    if not state.media_path or not state.ready_audio_path then
-        osd("Finish processing the full video first to save", 3)
+    local has_audio = (state.ready_audio_path ~= nil) and file_exists(state.ready_audio_path)
+    if not state.media_path or (not has_audio and not blur_is_enabled()) then
+        osd("Finish processing audio or enable Cover People first", 3)
         return
     end
     local dir, stem, ext = split_path(state.media_path)
-    local default_name = stem .. ".musicless." .. ext
-    open_menu_generic("musicless-save-menu", "Save Musicless Video", {
+    local suffix = (has_audio and blur_is_enabled()) and ".clean." or (has_audio and ".musicless." or ".blurred.")
+    local default_name = stem .. suffix .. ext
+    open_menu_generic("musicless-save-menu", "Save Processed Video", {
         {
             title = "Save as new file",
             hint = default_name,
@@ -987,7 +1402,7 @@ local function open_main_menu()
     local items = {}
     for _, m in ipairs(MODELS) do
         table.insert(items, {
-            title = "Model: " .. m.label,
+            title = "Audio Model: " .. m.label,
             hint = m.hint,
             active = (state.model == m.id),
             icon = (state.model == m.id) and "radio_button_checked" or "radio_button_unchecked",
@@ -1001,17 +1416,26 @@ local function open_main_menu()
         icon = state.live_checked and "check_box" or "check_box_outline_blank",
         value = script_cmd("toggle-live"),
     })
+    if blur_supported() then
+        table.insert(items, {
+            title = "Cover People: " .. blur_target_info(state.blur_target).label,
+            hint = blur_style_info(state.blur_style).label .. " (b)",
+            active = blur_is_enabled(),
+            icon = blur_is_enabled() and "visibility_off" or "visibility",
+            value = script_cmd("open-blur-menu"),
+        })
+    end
     if state.media_is_local then
         table.insert(items, {
-            title = state.bg_running and ("Cancel Full-Video Processing (" .. state.bg_pct .. "%)") or "Process Full Video",
+            title = state.bg_running and ("Cancel Full-Video Audio (" .. state.bg_pct .. "%)") or "Process Full Video Audio",
             hint = model_info(state.model).label .. " (Shift+M)",
             active = state.bg_running,
             icon = state.bg_running and "cancel" or "auto_fix_high",
             value = script_cmd("toggle-process"),
         })
-        if state.ready_audio_path and file_exists(state.ready_audio_path) then
+        if (state.ready_audio_path and file_exists(state.ready_audio_path)) or blur_is_enabled() then
             table.insert(items, {
-                title = "Save Musicless Video...",
+                title = "Save Processed Video...",
                 hint = "New file or replace original (Ctrl+s)",
                 icon = "save",
                 value = script_cmd("open-save-menu"),
@@ -1021,7 +1445,7 @@ local function open_main_menu()
     open_menu_generic("musicless-menu", "Musicless", items)
 end
 
--- ---------- Model switching ----------
+-- ---------- Audio model switching ----------
 
 local function set_model(new_model)
     if new_model ~= "spleeter" and new_model ~= "uvr" and new_model ~= "tiger" then return end
@@ -1055,7 +1479,7 @@ local function set_model(new_model)
     update_ui()
 end
 
--- ---------- MPV hooks ----------
+-- ---------- MPV hooks & keybindings ----------
 
 mp.register_script_message("uosc-version", function()
     state.uosc_available = true
@@ -1078,20 +1502,38 @@ end)
 
 mp.register_script_message("set-model", set_model)
 mp.register_script_message("open-menu", open_main_menu)
+mp.register_script_message("open-blur-menu", open_blur_menu)
 mp.register_script_message("open-save-menu", open_save_menu)
 mp.register_script_message("confirm-replace", open_replace_confirm_menu)
 
+mp.register_script_message("set-blur-target", function(target)
+    if target ~= "off" and target ~= "women" and target ~= "men" and target ~= "everyone" then return end
+    apply_blur_settings(target, state.blur_style, state.blur_indecent)
+end)
+
+mp.register_script_message("set-blur-style", function(style)
+    if style ~= "outline" and style ~= "box" and style ~= "face" and style ~= "frame" then return end
+    local target = (state.blur_target == "off") and state.blur_last_target or state.blur_target
+    apply_blur_settings(target, style, state.blur_indecent)
+end)
+
+mp.register_script_message("toggle-blur-indecent", function()
+    apply_blur_settings(state.blur_target, state.blur_style, not state.blur_indecent)
+end)
+
 mp.register_script_message("do-save-new", function()
     if not state.media_path then return end
+    local has_audio = (state.ready_audio_path ~= nil) and file_exists(state.ready_audio_path)
     local dir, stem, ext = split_path(state.media_path)
-    remux_video(dir .. stem .. ".musicless." .. ext, false)
+    local suffix = (has_audio and blur_is_enabled()) and ".clean." or (has_audio and ".musicless." or ".blurred.")
+    save_video(dir .. stem .. suffix .. ext, false)
 end)
 
 mp.register_script_message("do-save-custom", prompt_custom_save_path)
 
 mp.register_script_message("do-save-replace", function()
     if not state.media_path then return end
-    remux_video(state.media_path, true)
+    save_video(state.media_path, true)
 end)
 
 mp.observe_property("pause", "bool", function(_, val)
@@ -1162,11 +1604,15 @@ mp.register_event("end-file", function()
 end)
 
 mp.register_event("shutdown", function()
+    if state.save_cmd then pcall(mp.abort_async_command, state.save_cmd) end
+    if state.blur_dl_cmd then pcall(mp.abort_async_command, state.blur_dl_cmd) end
     stop_bg_process(true)
     stop_live_pipe()
+    detach_blur_vf()
     run_sync({ "rm", "-rf", RUNTIME_DIR })
 end)
 
+-- Keybindings
 mp.add_key_binding("m", "musicless-toggle-live", function()
     set_live_checked(not state.live_checked)
 end)
@@ -1175,6 +1621,14 @@ mp.add_key_binding("M", "musicless-toggle-process", function()
         stop_bg_process(false)
     else
         start_bg_process()
+    end
+end)
+mp.add_key_binding("b", "musicless-blur-menu", open_blur_menu)
+mp.add_key_binding("B", "musicless-blur-toggle", function()
+    if state.blur_target == "off" then
+        apply_blur_settings(state.blur_last_target, state.blur_style, state.blur_indecent)
+    else
+        apply_blur_settings("off", state.blur_style, false)
     end
 end)
 mp.add_key_binding("Alt+m", "musicless-menu", open_main_menu)
