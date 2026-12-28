@@ -1634,4 +1634,14 @@ end)
 mp.add_key_binding("Alt+m", "musicless-menu", open_main_menu)
 mp.add_key_binding("Ctrl+s", "musicless-save", open_save_menu)
 
+local uosc_probe_tries = 0
+local uosc_probe_timer
+uosc_probe_timer = mp.add_periodic_timer(0.25, function()
+    uosc_probe_tries = uosc_probe_tries + 1
+    if state.uosc_available or uosc_probe_tries > 20 then
+        uosc_probe_timer:kill()
+        return
+    end
+    mp.commandv("script-message-to", "uosc", "get-version", SCRIPT_NAME)
+end)
 mp.commandv("script-message-to", "uosc", "get-version", SCRIPT_NAME)
